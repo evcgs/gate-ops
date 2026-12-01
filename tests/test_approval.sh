@@ -19,7 +19,7 @@ LOCAL_APP_DIR="$d/app"
 EOF
 
     HOME="$home" DEPLOY_CONF="$profile" GATEO_PLAN_TTL=300 \
-        bash "$TEST_ROOT/scripts/gateo-plan.sh" backend > "$d/plan.out"
+        GATEO_PLAN_SKIP_LOCK=1 bash "$TEST_ROOT/scripts/gateo-plan.sh" backend > "$d/plan.out"
     plan=$(find "$home/.gateo/plans" -name '*.plan' -type f | head -1)
     assert_file_exists "$plan"
     id=$(basename "$plan" .plan)
@@ -42,7 +42,7 @@ test_plan_tamper_and_expiry_are_blocked() {
     d=$(new_case_dir)
     home="$d/home"
     mkdir -p "$home"
-    HOME="$home" GATEO_PLAN_TTL=300 bash "$TEST_ROOT/scripts/gateo-plan.sh" frontend admin >/dev/null
+    HOME="$home" GATEO_PLAN_TTL=300 GATEO_PLAN_SKIP_LOCK=1 bash "$TEST_ROOT/scripts/gateo-plan.sh" frontend admin >/dev/null
     plan=$(find "$home/.gateo/plans" -name '*.plan' -type f | head -1)
     id=$(basename "$plan" .plan)
 
@@ -55,7 +55,7 @@ test_plan_tamper_and_expiry_are_blocked() {
     assert_ne 0 "$status" "tampered plan was accepted"
     assert_contains "$output" "ID" "tamper rejection did not identify the plan ID mismatch"
 
-    HOME="$home" GATEO_PLAN_TTL=300 bash "$TEST_ROOT/scripts/gateo-plan.sh" frontend h5 >/dev/null
+    HOME="$home" GATEO_PLAN_TTL=300 GATEO_PLAN_SKIP_LOCK=1 bash "$TEST_ROOT/scripts/gateo-plan.sh" frontend h5 >/dev/null
     plan=$(find "$home/.gateo/plans" -name '*.plan' -type f | sort | tail -1)
     LC_ALL=C awk 'BEGIN{done=0} /^GATEO_PLAN_EXPIRES_EPOCH=/{print "GATEO_PLAN_EXPIRES_EPOCH=1"; done=1; next} {print} END{if(!done) exit 1}' \
         "$plan" > "$d/expired.plan"
@@ -89,7 +89,7 @@ HEALTH_URL="http://127.0.0.1/health"
 LOCAL_APP_DIR="$d/app"
 EOF
     HOME="$home" DEPLOY_CONF="$profile" GATEO_PLAN_TTL=300 \
-        bash "$TEST_ROOT/scripts/gateo-plan.sh" backend >/dev/null
+        GATEO_PLAN_SKIP_LOCK=1 bash "$TEST_ROOT/scripts/gateo-plan.sh" backend >/dev/null
     plan=$(find "$home/.gateo/plans" -name '*.plan' -type f | head -1)
     id=$(basename "$plan" .plan)
 

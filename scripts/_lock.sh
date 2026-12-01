@@ -24,8 +24,8 @@ LOCK_KEY="${PROJECT:-default}"
 LOCK_DIR="$LOCK_DIR_BASE/$LOCK_KEY"
 LOCK_TTL="${DEPLOY_LOCK_TTL:-1800}"
 LOCK_HEARTBEAT_INTERVAL="${DEPLOY_LOCK_HEARTBEAT_INTERVAL:-15}"
-LOCK_NONCE=""
-LOCK_HEARTBEAT_PID=""
+LOCK_NONCE="${LOCK_NONCE:-}"
+LOCK_HEARTBEAT_PID="${LOCK_HEARTBEAT_PID:-}"
 
 lock_now_host() {
     hostname 2>/dev/null || uname -n 2>/dev/null || echo unknown
@@ -85,6 +85,9 @@ acquire_lock() {
 }
 
 release_lock() {
+    # 先清理 SSH 主连接（本脚本 acquire_lock 的 trap 会覆盖 _ssh_pool 注册的 trap，
+    # 故在此主动调用；函数不存在时 no-op）。
+    declare -F ssh_pool_cleanup >/dev/null 2>&1 && ssh_pool_cleanup
     [[ -n "${LOCK_HEARTBEAT_PID:-}" ]] && kill "$LOCK_HEARTBEAT_PID" 2>/dev/null || true
     [[ -n "${LOCK_HEARTBEAT_PID:-}" ]] && wait "$LOCK_HEARTBEAT_PID" 2>/dev/null || true
     if [[ -n "${LOCK_NONCE:-}" && "$(cut -d'|' -f1 "$LOCK_DIR/owner" 2>/dev/null)" == "$LOCK_NONCE" ]]; then
@@ -112,4 +115,22 @@ verify_lock() {
     fi
     echo "🔒 锁复核通过（持锁者: ${recorded}）"
     return 0
+}
+
+# ---- 只读锁检查（plan 阶段用，不占用）----
+# 背景（2026-12-01）：plan 取锁会留下大量僵尸锁（用户不确认/换档案/重plan），
+# 且认领逻辑散落在各 deploy 脚本导致遗漏。治本：锁只在 apply 统一持有，
+# plan 仅报告是否有活跃发版，不占用、不产生 nonce。
+check_active_lock() {
+    [[ -d "$LOCK_DIR" ]] || return 1
+    local lock_mtime now holder
+    lock_mtime=$(stat -f %m "$LOCK_DIR/heartbeat" 2>/dev/null || stat -c %Y "$LOCK_DIR/heartbeat" 2>/dev/null || stat -f %m "$LOCK_DIR" 2>/dev/null || stat -c %Y "$LOCK_DIR" 2>/dev/null || echo 0)
+    now=$(date +%s)
+    holder=$(cat "$LOCK_DIR/owner" 2>/dev/null || echo '未知')
+    if (( now - ${lock_mtime:-0} <= LOCK_TTL )); then
+        echo "⚠️  检测到活跃发版锁（持有者: ${holder}），但 plan 不占用锁，可继续生成计划。" >&2
+        echo "   apply 时若锁仍被占用会被拒绝（单写者原则在 apply 阶段生效）。" >&2
+        return 0
+    fi
+    return 1
 }

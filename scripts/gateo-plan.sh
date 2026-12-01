@@ -6,6 +6,12 @@ umask 077
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
 # shellcheck disable=SC1091
 source "$SCRIPT_DIR/_approval.sh"
+# shellcheck disable=SC1091
+source "$SCRIPT_DIR/_lock.sh"
+
+# 锁只在 apply 阶段统一持有（gateo-apply.sh 取锁，deploy 脚本共享）。
+# plan 阶段只读报告活跃锁，不占用——避免用户不确认/换档案导致僵尸锁。
+check_active_lock || true
 
 KIND=${1:-}
 TARGET=${2:-}

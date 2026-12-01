@@ -90,6 +90,7 @@ PROJECT=project-a bash scripts/rollback.sh frontend admin       # 前端最近�
 | `DEPLOY_BACKUP_DIR` / `DEPLOY_KEEP` | 备份目录 / 保留份数（默认 20） |
 | `DEPLOY_EVIDENCE_DIR` | 证据目录（设置后脚本全程输出自动留档 `gateo-deploy-output.txt`） |
 | `E2E_MODE` | 浏览器 E2E 档位临时覆盖（auto/always/off，单次发版有效） |
+| `GATEO_SSH_POOL` | SSH 连接复用开关（默认 1=自动建 ControlMaster 主连接，消除密集新建握手被中间链路限流；0=关闭）。用户显式在 `SSH_OPTS` 带 ControlPath/ControlMaster 时不重复注入 |
 | `FORCE=1` | ⛔ 跳过前置检查，见下方铁律 |
 
 ## Agent 行为铁律（必须遵守）
@@ -99,6 +100,7 @@ PROJECT=project-a bash scripts/rollback.sh frontend admin       # 前端最近�
 1. **禁止自行使用 `FORCE=1`**。前置检查未通过 = 发现了真实风险，你必须把差异清单完整报告给用户，等用户明确说出"强制发版"或"跳过检查"后才能加 `FORCE=1`。网络/SSH 故障导致的检查失败同样禁止用 FORCE 绕过——先修连通性。
    **例行发版不需要 FORCE**：差异=本次待发内容是常态，在确认闸门里与用户确认期望差异清单后，用 `DEPLOY_EXPECT_DIFFS="文件1,文件2"` 传入发版命令，预检会校验"实际差异 ⊆ 期望清单"后放行；只有出现**清单外**差异或用户明确授权跳过全部检查时才允许 FORCE=1（用 FORCE 的发版，台账备注必须记录原因与用户确认）。
    **⚠️ 路径基准（2026-11-04 project-b 实录教训）**：`DEPLOY_EXPECT_DIFFS` 的路径**相对 LOCAL_APP_DIR**，即 precheck 差异清单的原样路径；**不是 git 仓库根的路径**——两者经常不同（如 git 内 `app/app/api/auth.py` = 差异清单里的 `app/api/auth.py`）。直接从 precheck 差异清单复制，不要从 git status 换算。`DEPLOY_EXPECT_DIFFS` 必须在 **gateo-plan 时**传入（写入计划 manifest，apply 自动携带），不是 apply 时才加。
+   **SSH kex reset（2026-11-20 已内置修复）**：若遇 `kex_exchange_identification: Connection reset by peer`，根因是本地到服务器链路的中间设备对**高频新建 SSH 连接限流**（受控实验：快速新建 30 次失败 14 次、间隔 1 秒失败 4/15、ControlMaster 复用 30 次 0 失败）。现已由 `scripts/_ssh_pool.sh` 自动建主连接复用（默认开启，`GATEO_SSH_POOL=0` 可关），无需手动传 SSH_OPTS。**不要为此用 FORCE**——盲目重试不降低失败率（频率不降），且失败发生在覆盖前不影响线上；确认线上未被触碰后直接重试即可。
 2. **差异方向口诀：本地多 = 待发版（正常）；云端多 = 先同步 云端→本地（事故信号）**。precheck 报差异 ≠ 事故：若差异是本地已知、尚未发版的工作，确认归属后正常发版即可；若云端存在你不知道的改动（热修/他人部署），才是事故信号。注意 tar 发版会把本地 mtime 带上云端，**云端 mtime 不能证明有人在服务器上改过文件**。
 3. **单写者原则**：同一时间只允许一个会话**发版**，其他会话对云端只读；**并行修改本地源码允许**（多会话各领任务是常态），但前提是源码已 git 管理（见 `references/config-schema.md` 接入检查项）且各会话分段 commit——**发版前差异归属必须判定并记录进台账**，归属不明（未提交且不知来源）的差异不得发版。**发版锁已内置**（`scripts/_lock.sh`）：deploy 脚本会拒绝并发发版，锁 30 分钟未释放自动回收；若上次发版会话异常中断，按脚本输出提示手动清锁后重试。
 4. **发版只走标准链路**（gateo-plan → 用户确认 → gateo-apply，已带计划闸门+预检+备份）；任何"直接上服务器改文件"的操作都是违规，直接跑 deploy 脚本会被计划闸门硬拒绝——**补生成计划并走确认，而不是绕过**。分析/诊断/规划不构成发版授权。
@@ -221,3 +223,15 @@ preflight → plan → approval → backup → apply → readiness → acceptanc
 - `profiles/project-a.sh` / `profiles/template.sh`：档案配置项说明
 - `plans/`：大版本 release-plan 与路线规划存档（例行发版不使用；验收报告与截图统一存 `evidence/`）
 - `evidence/`：证据中心（每项目 × 每次发版一个目录：脚本输出留档 + 验收报告 + E2E 截图；约定见 `evidence/README.md`，总目录 `records/_index.md` 由 `scripts/build-index.sh` 聚合生成）
+
+### 锁机制：apply 统一持有（2026-12-01 重构）
+- **唯一取锁点**：`gateo-apply.sh` 在 exec/deploy 前 `acquire_lock`，子进程继承 `LOCK_NONCE`，EXIT trap 保证释放。
+- **plan 阶段**：`check_active_lock` 只读报告，**不占用锁**。避免用户不确认/换档案/重 plan 留下僵尸锁。
+- **deploy 脚本**：不再取锁/认领，只 `verify_lock` 复核；直接调用被 `gateo_require_plan` 闸门拒绝。
+- 历史教训：曾把锁前移到 plan（2026-12-01 上午），因认领逻辑散落 backend/frontend 且 plan 有大量不死走分支，产生多个僵尸锁 → 已回退重构。
+
+### custom 发版必须同步非 py 资源（2026-12-01 project-i V2 样式事故）
+- 事故：deploy 命令 `cp -f $S/crm/*.py` 只同步 Python，遗漏 `v2_style.css`（18KB）。本地测试全绿（本地有 CSS），线上 V2 渲染只有 DOM 无样式。
+- 纪律：custom 模式的 staging 与 cp 命令必须覆盖目录内**全部源码资源**（.py/.css/.js/.json），用 `for f in $S/crm/*; do cp -f "$f" ...; done` 而非 `*.py` glob。
+- 双重校验：发版后除 health/root 外，必须校验「资源文件字节数」与「实际渲染 HTML 含 CSS 变量」——纯 health200 无法发现此类缺失。
+- staging 路径：专用档案若改 staging 目录名（如 _staging_v2css_xxx），必须同步改 DEPLOY_CUSTOM_CMD 里的 `S=` 变量，否则命令取默认 _staging_current 旧内容（本次首次 apply 因此前端 chunk 回退，被 MIME 校验闸门拦下）。

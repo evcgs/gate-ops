@@ -48,6 +48,10 @@ SSH_OPTS="${SSH_OPTS:--o StrictHostKeyChecking=accept-new -o BatchMode=yes}"
 SERVER="${DEPLOY_SERVER:-${SERVER:-}}"
 [[ -n "$SERVER" ]] || { echo "❌ 未配置目标服务器——项目档案引用的凭据变量缺失？检查 ~/.gateo/credentials.sh 的 CRED_<项目>_SERVER"; exit 2; }
 [[ -n "$SSH_KEY" ]] || { echo "❌ 未配置 SSH_KEY，拒绝回滚"; exit 2; }
+# SSH 连接复用：消除密集新建握手被中间链路限流（详见 _ssh_pool.sh）
+# shellcheck disable=SC1091
+source "$SCRIPT_DIR/_ssh_pool.sh"
+ssh_pool_init
 _server_host="${SERVER#*@}"
 [[ -n "$_server_host" ]] && exec > >(sed "s|$_server_host|<server>|g") 2>&1
 BACKUP_DIR="${DEPLOY_BACKUP_DIR:-${BACKUP_DIR:-}}"
@@ -95,6 +99,38 @@ verify_backup() {
     run_ssh "set -e; test -s $bak; tar -tzf $bak >/dev/null; if test -f $bak.sha256; then sha256sum -c $bak.sha256 --status; elif test -f $bak.md5; then md5sum -c $bak.md5 --status; else echo 'missing checksum sidecar' >&2; exit 1; fi"
 }
 
+# 安全恢复：解包到临时目录 → 定位目标子目录 → 校验关键文件 → 原子替换。
+# 杜绝「先清空 → tar 路径错位 → 目标空 → 服务崩溃」。
+# 用法: safe_restore <备份路径> <目标目录> <目录名> <关键文件1[:关键文件2...]>
+# 成功后目标目录内为备份内容；失败时目标目录不动。返回 0/1。
+safe_restore() {
+    local bak="$1" dest="$2" dirname="$3" keyfiles="${4:-}"
+    local tmp="${BACKUP_DIR}/_restore_tmp_$$"
+    run_ssh "set -e; rm -rf $tmp; mkdir -p $tmp; tar xzf $bak -C $tmp"
+    local restored
+    if [[ "$dirname" == "." ]]; then
+        # 前端备份：-C remote_dir . → tar 内为根级内容（./index.html）
+        restored="$tmp"
+    else
+        restored=$(run_ssh "find $tmp -type d -name '$dirname' | head -1" | tr -d '\r')
+    fi
+    if [[ -z "$restored" ]]; then
+        run_ssh "rm -rf $tmp" >/dev/null 2>&1 || true
+        echo "❌ 备份内找不到目录 ${dirname}，拒绝恢复（目标目录未改动）" >&2
+        return 1
+    fi
+    local count
+    count=$(run_ssh "find '$restored' -type f | wc -l" | tr -d ' ')
+    # 空壳/占位包必须拒绝：真实源码目录至少有 2 个文件
+    if [[ -z "$count" ]] || [[ "$count" -lt 2 ]]; then
+        run_ssh "rm -rf $tmp" >/dev/null 2>&1 || true
+        echo "❌ 备份内 $dirname 仅 ${count:-0} 个文件，疑似空壳包，拒绝恢复（目标目录未改动）" >&2
+        return 1
+    fi
+    echo "   安全校验通过：$dirname 含 ${count} 个文件，落点 ${restored#$tmp/}" >&2
+    run_ssh "set -e; find $dest -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +; cp -a '$restored'/. $dest/; rm -rf $tmp"
+}
+
 # 统一探活：HEALTH_CMD 优先；否则按备份类型选 curl（src 型）/ 容器内 python3（app 型）
 probe() {
     local bak_type="$1"
@@ -135,7 +171,8 @@ case "$CMD" in
         require_safe_remote_dir "$remote_dir" "前端恢复目录" || exit 2
         verify_backup "$bak" || { echo "❌ 备份完整性校验失败，拒绝回滚"; exit 1; }
         echo "⏪ 恢复 $name ← $bak"
-        run_ssh "set -e; mkdir -p $remote_dir; find $remote_dir -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +; tar xzf $bak -C $remote_dir; echo '✅ 前端已精确回滚: '$remote_dir"
+        safe_restore "$bak" "$remote_dir" "." "index.html" || exit 1
+        echo "✅ 前端已精确回滚: $remote_dir"
         ;;
 
     backend)
@@ -155,21 +192,27 @@ case "$CMD" in
         echo "⏪ 恢复后端 ← ${bak}（类型: ${BAK_TYPE}）"
         if [[ "$BAK_TYPE" == "src" ]]; then
             require_safe_remote_dir "$RSYNC_DEST" "源码恢复目录" || exit 2
+            # 安全恢复（2026-12-01 project-i 502 事故根治）：
+            # 备份打包时 BK_PARENT 可为 "/"（含 BACKUP_TARGETS）或 dirname(RSYNC_DEST)，
+            # tar 内路径分别为 "www/wwwroot/.../crm/" 与 "crm/"；旧代码写死 -C
+            # dirname(RSYNC_DEST) 导致前者解包错位、清空后源码丢失。
+            SRC_ROOT_NAME=$(basename "$RSYNC_DEST")
             if [[ "$DEPLOY_MODE" == "process" ]]; then
                 [[ -n "$DEPLOY_RELOAD_CMD" ]] || { echo "❌ process 模式回滚需要档案配置 DEPLOY_RELOAD_CMD"; exit 2; }
-                RSYNC_PARENT=$(dirname "$RSYNC_DEST")
                 echo "   步骤: 源码恢复($RSYNC_DEST) → 重载服务(DEPLOY_RELOAD_CMD) → 健康检查"
-                run_ssh "set -e; find $RSYNC_DEST -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +; tar xzf $bak -C $RSYNC_PARENT; $DEPLOY_RELOAD_CMD"
+                safe_restore "$bak" "$RSYNC_DEST" "$SRC_ROOT_NAME" "__init__.py:app.py" || exit 1
+                run_ssh "$DEPLOY_RELOAD_CMD"
             else
                 [[ -n "$PROJECT_DIR" ]] || { echo "❌ src 型备份回滚需要档案配置 PROJECT_DIR（compose 重建目录）"; exit 2; }
-                RSYNC_PARENT=$(dirname "$RSYNC_DEST")
                 echo "   步骤: 源码恢复($RSYNC_DEST) → compose 重建 → 健康检查"
-                run_ssh "set -e; find $RSYNC_DEST -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +; tar xzf $bak -C $RSYNC_PARENT; cd $PROJECT_DIR && $COMPOSE_CMD -f $COMPOSE_FILE up -d --build"
+                safe_restore "$bak" "$RSYNC_DEST" "$SRC_ROOT_NAME" "__init__.py:app.py" || exit 1
+                run_ssh "cd $PROJECT_DIR && $COMPOSE_CMD -f $COMPOSE_FILE up -d --build"
             fi
         else
             echo "   步骤: 构建源恢复 → 容器先清后灌 → 重启 → 健康检查"
             require_safe_remote_dir "$BUILD_SRC" "构建源目录" || exit 2
-            run_ssh "set -e; find $BUILD_SRC/app -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +; tar xzf $bak -C $BUILD_SRC; tar czf - -C $BUILD_SRC app | docker exec -i $CONTAINER sh -c 'rm -rf /app/app && cd /app && tar xzf -'; docker restart $CONTAINER"
+            safe_restore "$bak" "$BUILD_SRC/app" "app" "__init__.py:main.py" || exit 1
+            run_ssh "set -e; tar czf - -C $BUILD_SRC app | docker exec -i $CONTAINER sh -c 'rm -rf /app/app && cd /app && tar xzf -'; docker restart $CONTAINER"
         fi
         echo "⏳ 等待健康检查..."
         sleep 8

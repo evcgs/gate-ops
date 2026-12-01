@@ -56,6 +56,10 @@ SSH_OPTS="${SSH_OPTS:--o StrictHostKeyChecking=accept-new -o BatchMode=yes}"
 SERVER="${DEPLOY_SERVER:-${SERVER:-}}"
 [[ -n "$SERVER" ]] || { echo "❌ 未配置目标服务器——项目档案引用的凭据变量缺失？检查 ~/.gateo/credentials.sh 的 CRED_<项目>_SERVER"; exit 2; }
 [[ -n "$SSH_KEY" ]] || { echo "❌ 未配置 SSH_KEY；为避免错误选择默认身份，拒绝发版"; exit 2; }
+# SSH 连接复用：消除密集新建握手被中间链路限流（详见 _ssh_pool.sh）
+# shellcheck disable=SC1091
+source "$SCRIPT_DIR/_ssh_pool.sh"
+ssh_pool_init
 _server_host="${SERVER#*@}"
 [[ -n "$_server_host" ]] && exec > >(sed "s|$_server_host|<server>|g") 2>&1
 BACKUP_DIR="${DEPLOY_BACKUP_DIR:-${BACKUP_DIR:-}}"
@@ -109,8 +113,9 @@ if [[ -z "$LOCK_LIB" ]]; then
 else
     # shellcheck disable=SC1090
     source "$LOCK_LIB"
-    if ! acquire_lock; then exit 1; fi
-    echo "🔒 已取得发版锁: $LOCK_DIR"
+    # 锁由 gateo-apply.sh 统一持有（唯一取锁点）；本脚本经计划闸门，
+    # 直接调用会被 gateo_require_plan 拒绝。此处不再重复取锁/认领。
+    echo "🔒 沿用 apply 持有的发版锁: $LOCK_DIR"
 fi
 
 # 前端站点展示地址（档案可覆盖，仅用于完成提示）
